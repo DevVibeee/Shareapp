@@ -1,0 +1,6 @@
+{
+  "name": "SwiftBeam — Direct Video Share",
+  "description": "Share videos directly between computer and mobile phone at full speed with QR pairing and zero database.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
