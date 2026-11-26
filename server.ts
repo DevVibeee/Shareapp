@@ -15,6 +15,8 @@ const IS_PROD =
   process.env.NODE_ENV === 'production' ||
   (process.env.NODE_ENV !== 'development' && fs.existsSync(path.join(DIST_DIR, 'index.html')));
 
+const ROOM_GRACE_MS = 90_000; // Keep room alive for 90s across browser refreshes
+
 type DeviceType = 'mobile' | 'tablet' | 'desktop';
 
 interface ClientSession {
@@ -33,6 +35,7 @@ interface Room {
   hostId: string;
   peers: Set<string>;
   createdAt: number;
+  graceTimer: ReturnType<typeof setTimeout> | null;
 }
 
 const clients = new Map<string, ClientSession>();
@@ -68,11 +71,9 @@ function getNetworkKey(req: http.IncomingMessage): string {
   } else {
     ip = req.socket.remoteAddress || 'unknown';
   }
-  // Normalize IPv4-mapped IPv6 addresses
   if (ip.startsWith('::ffff:')) {
     ip = ip.slice(7);
   }
-  // Hash so raw IPs are never exposed to other clients
   return crypto.createHash('sha256').update(ip).digest('hex').slice(0, 16);
 }
 
@@ -92,6 +93,13 @@ function generateRoomCode(): string {
 function sendJson(ws: WebSocket, payload: Record<string, unknown>): void {
   if (ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
+  }
+}
+
+function clearRoomGraceTimer(room: Room): void {
+  if (room.graceTimer !== null) {
+    clearTimeout(room.graceTimer);
+    room.graceTimer = null;
   }
 }
 
@@ -131,7 +139,7 @@ function getRoomPeersPayload(room: Room) {
   return list;
 }
 
-function leaveCurrentRoom(client: ClientSession): void {
+function leaveCurrentRoom(client: ClientSession, immediateDeleteIfEmpty: boolean): void {
   const code = client.roomCode;
   if (!code) return;
 
@@ -144,7 +152,18 @@ function leaveCurrentRoom(client: ClientSession): void {
   room.peers.delete(client.id);
 
   if (room.peers.size === 0) {
-    rooms.delete(code);
+    if (immediateDeleteIfEmpty) {
+      clearRoomGraceTimer(room);
+      rooms.delete(code);
+    } else {
+      clearRoomGraceTimer(room);
+      room.graceTimer = setTimeout(() => {
+        const current = rooms.get(code);
+        if (current && current.peers.size === 0) {
+          rooms.delete(code);
+        }
+      }, ROOM_GRACE_MS);
+    }
   } else {
     for (const peerId of room.peers) {
       const peer = clients.get(peerId);
@@ -164,15 +183,33 @@ function leaveCurrentRoom(client: ClientSession): void {
   broadcastRadar(client.networkKey);
 }
 
-function joinRoom(client: ClientSession, code: string): Room | null {
-  const room = rooms.get(code);
-  if (!room) return null;
+function joinRoom(client: ClientSession, code: string, createIfMissing = false): Room | null {
+  let room = rooms.get(code);
+  if (!room) {
+    if (!createIfMissing) return null;
+    room = {
+      code,
+      hostId: client.id,
+      peers: new Set(),
+      createdAt: Date.now(),
+      graceTimer: null,
+    };
+    rooms.set(code, room);
+  }
+
+  clearRoomGraceTimer(room);
 
   if (client.roomCode === code) {
+    room.peers.add(client.id);
+    sendJson(client.ws, {
+      type: 'room:joined',
+      code,
+      peers: getRoomPeersPayload(room),
+    });
     return room;
   }
 
-  leaveCurrentRoom(client);
+  leaveCurrentRoom(client, false);
 
   room.peers.add(client.id);
   client.roomCode = code;
@@ -218,7 +255,7 @@ async function startServer() {
   const wss = new WebSocketServer({
     server,
     path: '/ws',
-    maxPayload: 2 * 1024 * 1024, // 2MB max per WS message
+    maxPayload: 4 * 1024 * 1024,
   });
 
   wss.on('connection', (ws, req) => {
@@ -248,6 +285,8 @@ async function startServer() {
     });
 
     ws.on('message', (data, isBinary) => {
+      session.isAlive = true;
+
       // Pure RAM pass-through for fallback video chunks between peers in the same room
       if (isBinary) {
         if (!session.roomCode) return;
@@ -273,7 +312,7 @@ async function startServer() {
       }
 
       const rawText = typeof data === 'string' ? data : data.toString('utf8');
-      if (rawText.length > 65536) return; // Cap JSON control messages at 64KB
+      if (rawText.length > 65536) return;
 
       let msg: Record<string, unknown>;
       try {
@@ -288,6 +327,11 @@ async function startServer() {
       if (typeof type !== 'string') return;
 
       switch (type) {
+        case 'ping': {
+          sendJson(ws, { type: 'pong' });
+          break;
+        }
+
         case 'register': {
           session.name = sanitizeText(msg.name, 32, 'My Device');
           session.deviceType = sanitizeDeviceType(msg.deviceType);
@@ -296,13 +340,14 @@ async function startServer() {
         }
 
         case 'room:create': {
-          leaveCurrentRoom(session);
+          leaveCurrentRoom(session, true);
           const code = generateRoomCode();
           const room: Room = {
             code,
             hostId: session.id,
             peers: new Set([session.id]),
             createdAt: Date.now(),
+            graceTimer: null,
           };
           rooms.set(code, room);
           session.roomCode = code;
@@ -321,7 +366,7 @@ async function startServer() {
             sendJson(ws, { type: 'room:error', message: 'Enter a valid 4 to 8 character room code.' });
             return;
           }
-          const room = joinRoom(session, code);
+          const room = joinRoom(session, code, false);
           if (!room) {
             sendJson(ws, { type: 'room:error', message: `No active transfer room found for code ${code}.` });
             return;
@@ -329,8 +374,15 @@ async function startServer() {
           break;
         }
 
+        case 'room:rejoin': {
+          const code = sanitizeRoomCode(msg.code);
+          if (!code) return;
+          joinRoom(session, code, true);
+          break;
+        }
+
         case 'room:leave': {
-          leaveCurrentRoom(session);
+          leaveCurrentRoom(session, true);
           sendJson(ws, { type: 'room:left' });
           break;
         }
@@ -345,13 +397,14 @@ async function startServer() {
 
           let code = session.roomCode;
           if (!code || !rooms.has(code)) {
-            leaveCurrentRoom(session);
+            leaveCurrentRoom(session, false);
             code = generateRoomCode();
             const room: Room = {
               code,
               hostId: session.id,
               peers: new Set([session.id]),
               createdAt: Date.now(),
+              graceTimer: null,
             };
             rooms.set(code, room);
             session.roomCode = code;
@@ -413,18 +466,18 @@ async function startServer() {
     });
 
     ws.on('close', () => {
-      leaveCurrentRoom(session);
+      // Keep the room alive during grace window so direct page refreshes restore seamlessly
+      leaveCurrentRoom(session, false);
       clients.delete(clientId);
       broadcastRadar(session.networkKey);
     });
   });
 
-  // Heartbeat to prune stale mobile connections
   const heartbeat = setInterval(() => {
     for (const [id, client] of clients.entries()) {
       if (!client.isAlive) {
         client.ws.terminate();
-        leaveCurrentRoom(client);
+        leaveCurrentRoom(client, false);
         clients.delete(id);
         broadcastRadar(client.networkKey);
         continue;

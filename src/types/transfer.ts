@@ -43,6 +43,7 @@ export interface ActiveTransfer {
   fileSize: number;
   mimeType: string;
   bytesTransferred: number;
+  peerBytesConfirmed: number;
   speedBps: number;
   etaSeconds: number | null;
   status: TransferStatus;

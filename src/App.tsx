@@ -73,12 +73,15 @@ export default function App() {
     }
   }, [remoteRoomPeers, targetPeerId]);
 
-  // On mobile, switch to receive tab when a video arrives or a room joins with no queued files
+  const prevReceivedCountRef = useRef(0);
+
+  // On mobile, switch to inbox automatically whenever a new video finishes arriving
   useEffect(() => {
-    if (receivedVideos.length > 0 && queue.length === 0) {
-      setMobileTab('send'); // Received videos live right in the main feed below transfers
+    if (receivedVideos.length > prevReceivedCountRef.current) {
+      setMobileTab('send');
     }
-  }, [receivedVideos.length, queue.length]);
+    prevReceivedCountRef.current = receivedVideos.length;
+  }, [receivedVideos.length]);
 
   const addVideoFiles = async (fileList: FileList | File[]) => {
     setPickerWarning(null);
@@ -306,6 +309,145 @@ export default function App() {
             )}
           </div>
         </section>
+
+        {/* Live & Recent Transfers (Always visible on both Sender and Receiver regardless of mobile tab) */}
+        {transfers.length > 0 && (
+          <section className="bg-white border border-[#E4E7EC] rounded-2xl p-5 sm:p-6 flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-3">
+              <h2 className="text-base font-semibold text-[#0F172A]">
+                Live Transfers
+              </h2>
+              {hasCompletedTransfers && (
+                <button
+                  type="button"
+                  onClick={clearCompletedTransfers}
+                  className="min-h-[36px] px-2.5 py-1 rounded-lg text-xs font-medium text-[#64748B] hover:text-[#0F172A] hover:bg-[#F1F5F9] transition-colors whitespace-nowrap"
+                >
+                  Clear finished
+                </button>
+              )}
+            </div>
+
+            <ul className="divide-y divide-[#E4E7EC]">
+              {transfers.map((tr) => {
+                const sentPct =
+                  tr.fileSize > 0
+                    ? Math.min(100, Math.round((tr.bytesTransferred / tr.fileSize) * 100))
+                    : tr.status === 'completed'
+                    ? 100
+                    : 0;
+                const confirmedPct =
+                  tr.fileSize > 0 && tr.peerBytesConfirmed > 0
+                    ? Math.min(100, Math.round((tr.peerBytesConfirmed / tr.fileSize) * 100))
+                    : tr.status === 'completed'
+                    ? 100
+                    : tr.direction === 'send' && tr.transport === 'relay'
+                    ? 0
+                    : sentPct;
+                const displayPct = tr.direction === 'send' ? confirmedPct : sentPct;
+                const isActive =
+                  tr.status === 'queued' ||
+                  tr.status === 'connecting' ||
+                  tr.status === 'transferring';
+                const eta = formatEta(tr.etaSeconds);
+
+                return (
+                  <li key={tr.id} className="py-3.5 first:pt-0 last:pb-0 flex flex-col gap-2.5">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <p className="text-sm font-medium text-[#0F172A] truncate">
+                          {tr.direction === 'send' ? 'Sending' : 'Receiving'}: {tr.fileName}
+                        </p>
+                        <p className="text-xs text-[#64748B] mt-0.5 flex flex-wrap items-center gap-1.5 tabular-nums">
+                          <span>
+                            {formatBytes(
+                              tr.direction === 'send' && tr.peerBytesConfirmed > 0
+                                ? tr.peerBytesConfirmed
+                                : tr.bytesTransferred
+                            )}{' '}
+                            / {formatBytes(tr.fileSize)}
+                          </span>
+                          <span aria-hidden="true">·</span>
+                          <span>{tr.peerName}</span>
+                          <span aria-hidden="true">·</span>
+                          <span>{tr.transport === 'p2p' ? 'Direct P2P' : 'Live Relay'}</span>
+                          {tr.direction === 'send' && isActive && sentPct !== confirmedPct && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>Sent {sentPct}% · Receiver {confirmedPct}%</span>
+                            </>
+                          )}
+                          {tr.status === 'transferring' && tr.speedBps > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono text-[#0066FF]">
+                                {formatSpeed(tr.speedBps)}
+                              </span>
+                            </>
+                          )}
+                          {tr.status === 'transferring' && eta && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span>{eta}</span>
+                            </>
+                          )}
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span
+                          className={`text-base sm:text-lg font-mono font-bold tabular-nums ${
+                            tr.status === 'completed'
+                              ? 'text-[#059669]'
+                              : tr.status === 'error' || tr.status === 'cancelled'
+                              ? 'text-[#DC2626]'
+                              : 'text-[#0066FF]'
+                          }`}
+                        >
+                          {tr.status === 'completed'
+                            ? '100%'
+                            : tr.status === 'cancelled'
+                            ? 'Cancelled'
+                            : tr.status === 'error'
+                            ? 'Failed'
+                            : `${displayPct}%`}
+                        </span>
+
+                        {isActive && (
+                          <button
+                            type="button"
+                            onClick={() => cancelTransfer(tr.id, tr.peerId, tr.transport)}
+                            aria-label={`Cancel ${tr.fileName}`}
+                            className="min-h-[36px] min-w-[36px] rounded-lg text-[#64748B] hover:text-[#DC2626] hover:bg-[#FEF2F2] flex items-center justify-center transition-colors"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="w-full h-2 rounded-full bg-[#E2E8F0] overflow-hidden">
+                      <div
+                        className={`h-full w-full origin-left transition-transform duration-150 ${
+                          tr.status === 'completed'
+                            ? 'bg-[#059669]'
+                            : tr.status === 'error' || tr.status === 'cancelled'
+                            ? 'bg-[#DC2626]'
+                            : 'bg-[#0066FF]'
+                        }`}
+                        style={{ transform: `scaleX(${displayPct / 100})` }}
+                      />
+                    </div>
+
+                    {tr.errorMessage && (
+                      <p className="text-xs text-[#DC2626]">{tr.errorMessage}</p>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
 
         {/* Mobile Segmented Switcher (Thumb-friendly mode toggle on phones/tablets) */}
         <div className="lg:hidden grid grid-cols-2 gap-1 p-1 bg-[#E2E8F0]/70 rounded-xl">
@@ -536,125 +678,6 @@ export default function App() {
                 </div>
               )}
             </section>
-
-            {/* Live & Recent Transfers */}
-            {transfers.length > 0 && (
-              <section className="bg-white border border-[#E4E7EC] rounded-2xl p-5 sm:p-6 flex flex-col gap-4">
-                <div className="flex items-center justify-between gap-3">
-                  <h2 className="text-base font-semibold text-[#0F172A]">
-                    Transfers
-                  </h2>
-                  {hasCompletedTransfers && (
-                    <button
-                      type="button"
-                      onClick={clearCompletedTransfers}
-                      className="min-h-[36px] px-2.5 py-1 rounded-lg text-xs font-medium text-[#64748B] hover:text-[#0F172A] hover:bg-[#F1F5F9] transition-colors whitespace-nowrap"
-                    >
-                      Clear finished
-                    </button>
-                  )}
-                </div>
-
-                <ul className="divide-y divide-[#E4E7EC]">
-                  {transfers.map((tr) => {
-                    const pct =
-                      tr.fileSize > 0
-                        ? Math.min(100, Math.round((tr.bytesTransferred / tr.fileSize) * 100))
-                        : tr.status === 'completed'
-                        ? 100
-                        : 0;
-                    const isActive =
-                      tr.status === 'queued' ||
-                      tr.status === 'connecting' ||
-                      tr.status === 'transferring';
-                    const eta = formatEta(tr.etaSeconds);
-
-                    return (
-                      <li key={tr.id} className="py-3.5 first:pt-0 last:pb-0 flex flex-col gap-2">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0">
-                            <p className="text-sm font-medium text-[#0F172A] truncate">
-                              {tr.direction === 'send' ? 'Sending' : 'Receiving'}: {tr.fileName}
-                            </p>
-                            <p className="text-xs text-[#64748B] mt-0.5 flex flex-wrap items-center gap-1.5 tabular-nums">
-                              <span>
-                                {formatBytes(tr.bytesTransferred)} / {formatBytes(tr.fileSize)}
-                              </span>
-                              <span aria-hidden="true">·</span>
-                              <span>{tr.peerName}</span>
-                              <span aria-hidden="true">·</span>
-                              <span>{tr.transport === 'p2p' ? 'Direct P2P' : 'Live Relay'}</span>
-                              {tr.status === 'transferring' && tr.speedBps > 0 && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="font-mono text-[#0066FF]">
-                                    {formatSpeed(tr.speedBps)}
-                                  </span>
-                                </>
-                              )}
-                              {tr.status === 'transferring' && eta && (
-                                <>
-                                  <span aria-hidden="true">·</span>
-                                  <span>{eta}</span>
-                                </>
-                              )}
-                            </p>
-                          </div>
-
-                          <div className="flex items-center gap-2 shrink-0">
-                            <span
-                              className={`text-xs font-mono font-semibold tabular-nums ${
-                                tr.status === 'completed'
-                                  ? 'text-[#059669]'
-                                  : tr.status === 'error' || tr.status === 'cancelled'
-                                  ? 'text-[#DC2626]'
-                                  : 'text-[#0F172A]'
-                              }`}
-                            >
-                              {tr.status === 'completed'
-                                ? 'Done'
-                                : tr.status === 'cancelled'
-                                ? 'Cancelled'
-                                : tr.status === 'error'
-                                ? 'Failed'
-                                : `${pct}%`}
-                            </span>
-
-                            {isActive && (
-                              <button
-                                type="button"
-                                onClick={() => cancelTransfer(tr.id, tr.peerId, tr.transport)}
-                                aria-label={`Cancel ${tr.fileName}`}
-                                className="min-h-[36px] min-w-[36px] rounded-lg text-[#64748B] hover:text-[#DC2626] hover:bg-[#FEF2F2] flex items-center justify-center transition-colors"
-                              >
-                                <X className="w-4 h-4" />
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="w-full h-1.5 rounded-full bg-[#E2E8F0] overflow-hidden">
-                          <div
-                            className={`h-full w-full origin-left transition-transform duration-150 ${
-                              tr.status === 'completed'
-                                ? 'bg-[#059669]'
-                                : tr.status === 'error' || tr.status === 'cancelled'
-                                ? 'bg-[#DC2626]'
-                                : 'bg-[#0066FF]'
-                            }`}
-                            style={{ transform: `scaleX(${pct / 100})` }}
-                          />
-                        </div>
-
-                        {tr.errorMessage && (
-                          <p className="text-xs text-[#DC2626]">{tr.errorMessage}</p>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              </section>
-            )}
 
             {/* Received Videos Section */}
             <section className="flex flex-col gap-4">

@@ -15,13 +15,19 @@ import {
   saveDeviceName,
 } from '../utils/device';
 
-const CHUNK_SIZE = 64 * 1024; // 64 KB chunks for fast streaming & low memory footprint
-const MAX_BUFFERED_AMOUNT = 512 * 1024; // 512 KB backpressure ceiling
+const CHUNK_SIZE = 64 * 1024; // 64 KB chunks
+const MAX_BUFFERED_AMOUNT = 512 * 1024; // 512 KB socket buffer ceiling
+const MAX_RELAY_IN_FLIGHT = 1536 * 1024; // 1.5 MB window ahead of far-peer ACKs
+const ACK_INTERVAL_BYTES = 384 * 1024; // Send ACK every 384 KB
+const ACK_INTERVAL_MS = 250; // Or at least every 250ms
+const ROOM_STORAGE_KEY = 'swiftbeam_active_room';
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun2.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ],
 };
 
@@ -34,13 +40,42 @@ interface IncomingStream {
   mimeType: string;
   chunks: ArrayBuffer[];
   bytesReceived: number;
+  lastAckedBytes: number;
+  lastAckAt: number;
   startedAt: number;
   lastUiUpdate: number;
   transport: TransportMode;
 }
 
+interface OutgoingAckState {
+  ackedBytes: number;
+  done: boolean;
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function readStoredRoomCode(): string | null {
+  try {
+    const val = window.sessionStorage.getItem(ROOM_STORAGE_KEY);
+    if (val && /^[A-Z0-9]{4,8}$/.test(val)) return val;
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+function writeStoredRoomCode(code: string | null): void {
+  try {
+    if (code) {
+      window.sessionStorage.setItem(ROOM_STORAGE_KEY, code);
+    } else {
+      window.sessionStorage.removeItem(ROOM_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export function useSwiftBeam() {
@@ -57,7 +92,10 @@ export function useSwiftBeam() {
 
   const [wsConnected, setWsConnected] = useState(false);
   const [nearbyPeers, setNearbyPeers] = useState<PeerInfo[]>([]);
-  const [roomCode, setRoomCode] = useState<string | null>(null);
+  const [roomCode, setRoomCode] = useState<string | null>(() => readStoredRoomCode());
+  const roomCodeRef = useRef<string | null>(roomCode);
+  roomCodeRef.current = roomCode;
+
   const [roomPeers, setRoomPeers] = useState<PeerInfo[]>([]);
   const roomPeersRef = useRef<PeerInfo[]>([]);
   roomPeersRef.current = roomPeers;
@@ -72,19 +110,22 @@ export function useSwiftBeam() {
   const pcsRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const dcsRef = useRef<Map<string, RTCDataChannel>>(new Map());
   const incomingStreamsRef = useRef<Map<string, IncomingStream>>(new Map());
+  const outgoingAckRef = useRef<Map<string, OutgoingAckState>>(new Map());
   const activeRelayPeerRef = useRef<string | null>(null);
   const cancelledTransfersRef = useRef<Set<string>>(new Set());
   const pendingJoinCodeRef = useRef<string | null>(null);
   const receivedVideosRef = useRef<ReceivedVideo[]>([]);
   receivedVideosRef.current = receivedVideos;
 
-  // Read ?join=CODE once on initial load so scanning a QR code on mobile auto-connects
+  // Read ?join=CODE on initial load; otherwise preserve any stored room across direct refreshes
   useEffect(() => {
     try {
       const params = new URLSearchParams(window.location.search);
       const joinCode = params.get('join');
       if (joinCode && joinCode.trim().length >= 4) {
-        pendingJoinCodeRef.current = joinCode.trim().toUpperCase();
+        const cleanCode = joinCode.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+        pendingJoinCodeRef.current = cleanCode;
+        writeStoredRoomCode(cleanCode);
         params.delete('join');
         const nextQuery = params.toString();
         const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash}`;
@@ -123,6 +164,30 @@ export function useSwiftBeam() {
     return found?.name || 'Connected Device';
   }, []);
 
+  const sendAckToSender = useCallback(
+    (stream: IncomingStream, isDone: boolean) => {
+      const payload = {
+        transferId: stream.transferId,
+        bytesReceived: stream.bytesReceived,
+        done: isDone,
+      };
+      if (stream.transport === 'p2p') {
+        const dc = dcsRef.current.get(stream.peerId);
+        if (dc && dc.readyState === 'open') {
+          dc.send(JSON.stringify({ kind: isDone ? 'transfer:done' : 'transfer:ack', ...payload }));
+          return;
+        }
+      }
+      sendWs({
+        type: 'transfer:control',
+        action: isDone ? 'relay:done' : 'relay:ack',
+        targetId: stream.peerId,
+        ...payload,
+      });
+    },
+    [sendWs]
+  );
+
   const handleIncomingControl = useCallback(
     (peerId: string, msg: Record<string, unknown>, transport: TransportMode) => {
       const kind = typeof msg.kind === 'string' ? msg.kind : typeof msg.action === 'string' ? msg.action : '';
@@ -143,6 +208,8 @@ export function useSwiftBeam() {
           mimeType,
           chunks: [],
           bytesReceived: 0,
+          lastAckedBytes: 0,
+          lastAckAt: performance.now(),
           startedAt: performance.now(),
           lastUiUpdate: 0,
           transport,
@@ -161,6 +228,7 @@ export function useSwiftBeam() {
           fileSize,
           mimeType,
           bytesTransferred: 0,
+          peerBytesConfirmed: 0,
           speedBps: 0,
           etaSeconds: null,
           status: 'transferring',
@@ -174,6 +242,8 @@ export function useSwiftBeam() {
           activeRelayPeerRef.current = null;
         }
 
+        sendAckToSender(stream, true);
+
         const blob = new Blob(stream.chunks, { type: stream.mimeType || 'video/mp4' });
         stream.chunks = [];
         const blobUrl = URL.createObjectURL(blob);
@@ -183,6 +253,7 @@ export function useSwiftBeam() {
 
         updateTransfer(stream.transferId, {
           bytesTransferred: stream.bytesReceived,
+          peerBytesConfirmed: stream.bytesReceived,
           speedBps,
           etaSeconds: 0,
           status: 'completed',
@@ -216,9 +287,29 @@ export function useSwiftBeam() {
             activeRelayPeerRef.current = null;
           }
         }
+      } else if (
+        kind === 'transfer:ack' ||
+        kind === 'relay:ack' ||
+        kind === 'transfer:done' ||
+        kind === 'relay:done'
+      ) {
+        const transferId = typeof msg.transferId === 'string' ? msg.transferId : '';
+        const bytesReceived = typeof msg.bytesReceived === 'number' ? msg.bytesReceived : 0;
+        const isDone = kind === 'transfer:done' || kind === 'relay:done' || msg.done === true;
+        if (!transferId) return;
+
+        const state = outgoingAckRef.current.get(transferId) || { ackedBytes: 0, done: false };
+        state.ackedBytes = Math.max(state.ackedBytes, bytesReceived);
+        if (isDone) state.done = true;
+        outgoingAckRef.current.set(transferId, state);
+
+        updateTransfer(transferId, {
+          peerBytesConfirmed: state.ackedBytes,
+          ...(isDone ? { status: 'completed', etaSeconds: 0 } : {}),
+        });
       }
     },
-    [getPeerName, updateTransfer, upsertTransfer]
+    [getPeerName, sendAckToSender, updateTransfer, upsertTransfer]
   );
 
   const handleIncomingBinary = useCallback(
@@ -230,6 +321,17 @@ export function useSwiftBeam() {
       stream.bytesReceived += chunk.byteLength;
 
       const now = performance.now();
+
+      // Periodically acknowledge received bytes so far-apart sender stays paced and synced
+      if (
+        stream.bytesReceived - stream.lastAckedBytes >= ACK_INTERVAL_BYTES ||
+        now - stream.lastAckAt >= ACK_INTERVAL_MS
+      ) {
+        stream.lastAckedBytes = stream.bytesReceived;
+        stream.lastAckAt = now;
+        sendAckToSender(stream, false);
+      }
+
       if (now - stream.lastUiUpdate >= 80 || stream.bytesReceived >= stream.fileSize) {
         stream.lastUiUpdate = now;
         const elapsed = Math.max(0.05, (now - stream.startedAt) / 1000);
@@ -239,12 +341,13 @@ export function useSwiftBeam() {
 
         updateTransfer(stream.transferId, {
           bytesTransferred: stream.bytesReceived,
+          peerBytesConfirmed: stream.bytesReceived,
           speedBps,
           etaSeconds,
         });
       }
     },
-    [updateTransfer]
+    [sendAckToSender, updateTransfer]
   );
 
   const cleanupPeerConnection = useCallback((peerId: string) => {
@@ -326,7 +429,12 @@ export function useSwiftBeam() {
   const ensurePeerConnection = useCallback(
     async (peerId: string, initiateIfLeader: boolean): Promise<RTCPeerConnection> => {
       const existing = pcsRef.current.get(peerId);
-      if (existing) return existing;
+      if (existing && existing.connectionState !== 'failed' && existing.connectionState !== 'closed') {
+        return existing;
+      }
+      if (existing) {
+        cleanupPeerConnection(peerId);
+      }
 
       const pc = new RTCPeerConnection(RTC_CONFIG);
       pcsRef.current.set(peerId, pc);
@@ -347,7 +455,11 @@ export function useSwiftBeam() {
       };
 
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        if (
+          pc.connectionState === 'failed' ||
+          pc.connectionState === 'disconnected' ||
+          pc.connectionState === 'closed'
+        ) {
           setP2pPeers((prev) => ({ ...prev, [peerId]: false }));
         }
       };
@@ -372,13 +484,14 @@ export function useSwiftBeam() {
 
       return pc;
     },
-    [sendWs, setupDataChannel]
+    [cleanupPeerConnection, sendWs, setupDataChannel]
   );
 
-  // Connect WebSocket signaling channel
+  // Connect WebSocket signaling channel with keepalive & session restoration
   useEffect(() => {
     let active = true;
     let reconnectTimer: number | null = null;
+    let keepaliveTimer: number | null = null;
     let attempt = 0;
 
     const connect = () => {
@@ -406,7 +519,19 @@ export function useSwiftBeam() {
           const code = pendingJoinCodeRef.current;
           pendingJoinCodeRef.current = null;
           ws.send(JSON.stringify({ type: 'room:join', code }));
+        } else {
+          const savedRoom = roomCodeRef.current || readStoredRoomCode();
+          if (savedRoom) {
+            ws.send(JSON.stringify({ type: 'room:rejoin', code: savedRoom }));
+          }
         }
+
+        if (keepaliveTimer !== null) window.clearInterval(keepaliveTimer);
+        keepaliveTimer = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          }
+        }, 20000);
       };
 
       ws.onmessage = async (event) => {
@@ -441,6 +566,9 @@ export function useSwiftBeam() {
         if (typeof type !== 'string') return;
 
         switch (type) {
+          case 'pong':
+            break;
+
           case 'welcome': {
             if (typeof msg.clientId === 'string') {
               setClientId(msg.clientId);
@@ -474,7 +602,10 @@ export function useSwiftBeam() {
           case 'room:created': {
             cleanupAllPeers();
             setRoomError(null);
-            setRoomCode(typeof msg.code === 'string' ? msg.code : null);
+            const code = typeof msg.code === 'string' ? msg.code : null;
+            setRoomCode(code);
+            roomCodeRef.current = code;
+            writeStoredRoomCode(code);
             setRoomPeers(Array.isArray(msg.peers) ? (msg.peers as PeerInfo[]) : []);
             break;
           }
@@ -483,8 +614,11 @@ export function useSwiftBeam() {
             cleanupAllPeers();
             setRoomError(null);
             setIncomingInvite(null);
+            const code = typeof msg.code === 'string' ? msg.code : null;
             const peers = Array.isArray(msg.peers) ? (msg.peers as PeerInfo[]) : [];
-            setRoomCode(typeof msg.code === 'string' ? msg.code : null);
+            setRoomCode(code);
+            roomCodeRef.current = code;
+            writeStoredRoomCode(code);
             setRoomPeers(peers);
 
             for (const p of peers) {
@@ -517,6 +651,8 @@ export function useSwiftBeam() {
           case 'room:left': {
             cleanupAllPeers();
             setRoomCode(null);
+            roomCodeRef.current = null;
+            writeStoredRoomCode(null);
             setRoomPeers([]);
             break;
           }
@@ -549,7 +685,7 @@ export function useSwiftBeam() {
                 await pc.addIceCandidate(new RTCIceCandidate(msg.candidate as RTCIceCandidateInit));
               }
             } catch {
-              // Ignore transient ICE/SDP races; relay fallback ensures delivery
+              // Relay fallback handles delivery cleanly
             }
             break;
           }
@@ -569,11 +705,15 @@ export function useSwiftBeam() {
 
       ws.onclose = () => {
         if (!active) return;
+        if (keepaliveTimer !== null) {
+          window.clearInterval(keepaliveTimer);
+          keepaliveTimer = null;
+        }
         setWsConnected(false);
         cleanupAllPeers();
-        setRoomCode(null);
         setRoomPeers([]);
-        const delay = Math.min(5000, 1000 * Math.pow(1.5, attempt));
+        // Keep roomCodeRef + sessionStorage intact so reconnect / refresh automatically rejoins!
+        const delay = Math.min(4000, 800 * Math.pow(1.4, attempt));
         attempt++;
         reconnectTimer = window.setTimeout(connect, delay);
       };
@@ -583,9 +723,8 @@ export function useSwiftBeam() {
 
     return () => {
       active = false;
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-      }
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      if (keepaliveTimer !== null) window.clearInterval(keepaliveTimer);
       cleanupAllPeers();
       if (wsRef.current) {
         wsRef.current.close();
@@ -637,6 +776,9 @@ export function useSwiftBeam() {
 
   const leaveRoom = useCallback(() => {
     setRoomError(null);
+    writeStoredRoomCode(null);
+    roomCodeRef.current = null;
+    setRoomCode(null);
     sendWs({ type: 'room:leave' });
   }, [sendWs]);
 
@@ -688,6 +830,10 @@ export function useSwiftBeam() {
     while (performance.now() - start < timeoutMs) {
       const dc = dcsRef.current.get(peerId);
       if (dc && dc.readyState === 'open') return dc;
+      const pc = pcsRef.current.get(peerId);
+      if (pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) {
+        return null;
+      }
       await sleep(80);
     }
     const dc = dcsRef.current.get(peerId);
@@ -699,13 +845,13 @@ export function useSwiftBeam() {
       if (items.length === 0) return;
       const peerName = getPeerName(peerId);
 
-      // Register all queued items immediately so the UI shows the full batch
       const transferJobs = items.map((item) => ({
         item,
         transferId: crypto.randomUUID(),
       }));
 
       for (const job of transferJobs) {
+        outgoingAckRef.current.set(job.transferId, { ackedBytes: 0, done: false });
         upsertTransfer({
           id: job.transferId,
           direction: 'send',
@@ -715,6 +861,7 @@ export function useSwiftBeam() {
           fileSize: job.item.size,
           mimeType: job.item.mimeType,
           bytesTransferred: 0,
+          peerBytesConfirmed: 0,
           speedBps: 0,
           etaSeconds: null,
           status: 'queued',
@@ -731,7 +878,7 @@ export function useSwiftBeam() {
         updateTransfer(transferId, { status: 'connecting' });
         let dc = dcsRef.current.get(peerId);
         if (!dc || dc.readyState !== 'open') {
-          dc = (await waitForDataChannelOpen(peerId, 1600)) ?? undefined;
+          dc = (await waitForDataChannelOpen(peerId, 2000)) ?? undefined;
         }
 
         const useP2p = Boolean(dc && dc.readyState === 'open');
@@ -791,6 +938,22 @@ export function useSwiftBeam() {
                 if (cancelledTransfersRef.current.has(transferId)) break;
                 await sleep(15);
               }
+
+              // Flow-control pacing for far-apart devices over relay: wait if >1.5MB ahead of receiver ACK
+              let stallWaitStart = performance.now();
+              while (
+                offset - (outgoingAckRef.current.get(transferId)?.ackedBytes ?? 0) >
+                MAX_RELAY_IN_FLIGHT
+              ) {
+                if (cancelledTransfersRef.current.has(transferId)) break;
+                if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+                  throw new Error('Connection lost during transfer.');
+                }
+                if (performance.now() - stallWaitStart > 8000) {
+                  break; // Safety valve if receiver ACK delayed
+                }
+                await sleep(25);
+              }
             }
 
             if (cancelledTransfersRef.current.has(transferId)) {
@@ -811,8 +974,10 @@ export function useSwiftBeam() {
             if (now - lastUiUpdate >= 80 || offset >= item.file.size) {
               lastUiUpdate = now;
               const elapsed = Math.max(0.05, (now - startedAt) / 1000);
-              const speedBps = offset / elapsed;
-              const remaining = Math.max(0, item.file.size - offset);
+              const acked = outgoingAckRef.current.get(transferId)?.ackedBytes ?? 0;
+              const effectiveBytes = useP2p ? offset : Math.max(acked, offset - MAX_RELAY_IN_FLIGHT);
+              const speedBps = (acked > 0 ? acked : offset) / elapsed;
+              const remaining = Math.max(0, item.file.size - effectiveBytes);
               const etaSeconds = speedBps > 0 ? remaining / speedBps : null;
 
               updateTransfer(transferId, {
@@ -838,9 +1003,20 @@ export function useSwiftBeam() {
             });
           }
 
+          // Wait briefly for receiver's final confirmation so both screens hit 100% together
+          const confirmWaitStart = performance.now();
+          while (
+            !outgoingAckRef.current.get(transferId)?.done &&
+            performance.now() - confirmWaitStart < 4000
+          ) {
+            if (cancelledTransfersRef.current.has(transferId)) break;
+            await sleep(50);
+          }
+
           const elapsed = Math.max(0.05, (performance.now() - startedAt) / 1000);
           updateTransfer(transferId, {
             bytesTransferred: item.file.size,
+            peerBytesConfirmed: item.file.size,
             speedBps: item.file.size / elapsed,
             etaSeconds: 0,
             status: 'completed',
